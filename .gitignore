@@ -1,0 +1,13 @@
+# personal settings (your sizing + screen area) - every user gets their own
+settings.json
+
+# build output - the .exe is shared through GitHub Releases, not the repo
+*.exe
+build/
+dist/
+*.spec
+
+# python
+.venv/
+__pycache__/
+*.pyc
