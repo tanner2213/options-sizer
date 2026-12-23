@@ -13,7 +13,7 @@ FONT = ImageFont.truetype("segoeui.ttf", 20)
 REGION = (300, 100, W, H)
 
 
-def chain(label="Puts", scroll=0, header=True, asks=None, lasts=None, raw=None):
+def chain(label="Puts", scroll=0, header=True, asks=None, lasts=None, raw=None, outline=None):
     """Strikes 560, 561... Ask of strike k is (k - 550) / 10 unless given."""
     im = Image.new("RGB", (W, H), (18, 20, 24))
     d = ImageDraw.Draw(im)
@@ -28,6 +28,9 @@ def chain(label="Puts", scroll=0, header=True, asks=None, lasts=None, raw=None):
         cells = (f"{k}", f"{ask - 0.02:.2f}", (raw or {}).get(k, f"{ask:.2f}"), f"{last:.2f}", "1234")
         for x, t in zip(XS, cells):
             d.text((x, TOP + i * ROW), t, font=FONT, fill="white", anchor="ma")
+    if outline:
+        y = TOP + (outline - 560 - scroll) * ROW + 14
+        d.rectangle((20, y - 20, W - 10, y + 20), outline=(4, 157, 250))
     return im
 
 
@@ -107,6 +110,24 @@ class TrackerTest(unittest.TestCase):
         r = self.step(chain(raw={580: ""}), click=at(580))
         self.assertIsNone(r["sel"])
         self.assertTrue(r["note"])
+
+    def test_outline_selects_without_any_click(self):
+        self.step(chain())
+        self.assertEqual(self.step(chain(outline=575))["sel"]["label"], "575P")
+        self.assertEqual(self.step(chain(outline=582))["sel"]["label"], "582P")
+        self.assertEqual(self.step(chain(outline=582, scroll=5))["sel"]["label"], "582P")
+        self.assertEqual(self.step(chain(outline=590, scroll=5))["sel"]["label"], "590P")
+
+    def test_outline_already_there_at_start(self):
+        self.assertEqual(self.step(chain(outline=575))["sel"]["label"], "575P")
+
+    def test_cleared_contract_stays_away_until_another_is_picked(self):
+        self.step(chain(outline=575))
+        self.t.clear()
+        self.assertIsNone(self.step(n=3)["sel"])
+        self.assertIsNone(self.step(chain(outline=575, scroll=4), n=3)["sel"])
+        self.assertEqual(self.step(chain(outline=580))["sel"]["label"], "580P")
+        self.assertEqual(self.step(chain(outline=575))["sel"]["label"], "575P")
 
     def test_price_moves(self):
         self.select()

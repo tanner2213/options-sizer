@@ -41,6 +41,7 @@ from tracker import Worker  # noqa: E402
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
 SETTINGS_FILE = APP_DIR / "settings.json"
+LOG_FILE = APP_DIR / "sizer.log"
 DEFAULTS = {"sizing_dollars": 1500.0, "stop_pct": 15.0, "tp_pct": 25.0, "rounding": "down", "region": None,
             "sizing_date": None, "window": None}
 OCR_SCALE = 2.0
@@ -97,6 +98,16 @@ def save_settings(s):
         return True
     except OSError:
         return False
+
+
+def log(line):
+    """Which contract was shown when, for finding out what went wrong. Stays on this PC; starts over at 200 KB."""
+    try:
+        big = LOG_FILE.exists() and LOG_FILE.stat().st_size > 200_000
+        with LOG_FILE.open("w" if big else "a") as f:
+            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S.%f}"[:-3] + f"  {line}\n")
+    except OSError:
+        pass
 
 
 def size_trade(price, s):
@@ -481,12 +492,25 @@ class App(tk.Tk):
 
     def _start(self):
         self.running = True
+        self._uncover_chain()
         self._show_nothing()
         self.worker.configure(self.settings["region"], True)
         self.clicks.enabled.set()
         self.run_btn.config(text="Stop")
         self.status.set("Reading the chain...")
         self.overlay.draw(self.settings["region"], note="Reading the chain...")
+
+    def _uncover_chain(self):
+        """Rows under the panel can't be clicked, so move it next to the chain if there's room."""
+        l, t, w, h = self.settings["region"]
+        x, y, pw, ph = self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height()
+        if x >= l + w or x + pw <= l or y >= t + h or y + ph <= t:
+            return
+        vx, _, vw, _ = virtual_screen()
+        for new_x in (l + w + 16, l - pw - 24):
+            if vx <= new_x and new_x + pw <= vx + vw:
+                self.geometry(f"+{new_x}+{y}")
+                return
 
     def _stop(self):
         self.running = False
@@ -499,7 +523,7 @@ class App(tk.Tk):
     def clear_selection(self):
         self._show_nothing()
         if self.running:
-            self._start()
+            self.worker.clear()
 
     # ---- showing results
     def _poll(self):
@@ -524,6 +548,8 @@ class App(tk.Tk):
         if self.status.get() != msg and self.apply_job is None:
             self.status.set(msg)
         if r["sel"]:
+            if not self.last or self.last["label"] != r["sel"]["label"]:
+                log(f"{r['sel']['label']} @ {r['sel']['price']:.2f}  read in {r['ms']:.0f} ms")
             self.last = r["sel"]
             self._show_contract(r["sel"])
         else:

@@ -29,6 +29,8 @@ It reads your screen with the text recognition built into Windows. It doesn't lo
 4. It starts by itself. Next time, just click **2. Start**; your chain area is remembered.
 5. **Click any contract row in the chain.** That's it.
 
+The app follows the blue outline Webull draws around the row you pick, so it works even when Webull runs as administrator (Windows hides clicks from other apps then). In brokers without an outline it uses your clicks.
+
 To switch contracts, click a different row. To stop tracking, click **Clear selection**.
 
 ---

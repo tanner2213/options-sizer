@@ -5,6 +5,8 @@ Three kinds of read keep it quick:
   * header read - the column headers and the Calls/Puts label (~0.03 s), whenever that area changes.
   * full read   - the whole chain area (~0.25 s). Finds where every row is. Done on a second thread when the
                   selected row isn't where it was, and every FULL_S as a check, so clicks don't wait for it.
+The contract is picked by the broker's own blue outline around the selected row (Webull draws one), or by a
+click. The outline matters: when Webull runs as administrator, Windows hides clicks in it from normal apps.
 Text recognition is skipped while the pixels haven't changed.
 """
 import threading
@@ -13,6 +15,7 @@ from dataclasses import dataclass
 
 from chain_parser import parse_chain
 
+OUTLINE_S = 0.05     # how often to look for the broker's outline around the selected row
 ROW_S = 0.2          # how often the selected row is checked
 HEAD_S = 0.5         # how often the header area is checked
 FULL_S = 5.0         # how often the whole area is checked
@@ -45,6 +48,29 @@ def middle(c):
 def median(values, default):
     values = sorted(values)
     return values[len(values) // 2] if values else default
+
+
+def is_outline_blue(p):
+    r, g, b = p[:3]
+    return b > 200 and b - r > 120 and b - g > 50 and g > 90
+
+
+def find_outline(img, pitch):
+    """Height of the middle of the outlined row in a narrow, full-height picture. None if there isn't one."""
+    w, column = img.width, list(img.getdata())
+    lines, start = [], None
+    for y in range(img.height + 1):
+        blue = y < img.height and all(is_outline_blue(p) for p in column[y * w:(y + 1) * w])
+        if blue and start is None:
+            start = y
+        elif not blue and start is not None:
+            if y - start <= 5:  # a thin line, not a blue button
+                lines.append((start + y - 1) / 2)
+            start = None
+    for top, bottom in zip(lines, lines[1:]):
+        if pitch * 0.75 <= bottom - top <= pitch * 1.3:
+            return (top + bottom) / 2
+    return None
 
 
 def price_of(contract, columns):
@@ -152,6 +178,59 @@ class Tracker:
         self.full_px = self.row_px = self.head_box = self.head_px = None
         self.header_misses = 0
         self.note, self.note_until = None, 0
+        self.row_at = None
+        self.outline = None      # (side, y) of the outlined row that was last dealt with
+        self.outline_tries = 0
+        self.cleared = None      # contract dismissed with Clear: don't bring it back just because it's outlined
+
+    def clear(self):
+        self.cleared = self.sel and self.sel.label()
+        self.sel = None
+        self.note_until = 0
+
+    # ---- the broker's outline
+    def _find_outline(self, region):
+        """(side, x, y) of the outlined row, or None."""
+        found = []
+        for c in self.info["layout"][0]:
+            if c.name == "ask" or (c.name == "last" and "ask" not in self.names()):
+                x = int(c.cx)
+                y = find_outline(self.ocr.grab((x, region[1], 2, region[3])), self.pitch)
+                if y is not None:
+                    found.append((c.side, x, region[1] + y))
+        return found[0] if len(found) == 1 else None  # around both sides: can't tell calls from puts
+
+    def names(self):
+        return {c.name for c in self.info["layout"][0]}
+
+    def follow_outline(self, region):
+        """Select the outlined row whenever the outline has moved. True if a contract was just read."""
+        if not self.info or not self.contracts:
+            return False
+        o = self._find_outline(region)
+        if not o:
+            return False
+        side, x, y = o
+        if self.outline and self.outline[0] == side and abs(self.outline[1] - y) < 3:
+            return False
+        before = self.sel
+        if self.select(region, x, y):
+            self.outline, self.outline_tries = (side, y), 0
+            if self.sel.label() == self.cleared:
+                self.sel = before
+                return False
+            self.cleared = None
+            self.note_until = 0
+            return True
+        self.outline_tries += 1
+        if self.outline_tries >= 5:
+            self.outline, self.outline_tries = (side, y), 0
+            self.sel = None
+            self._say_unreadable()
+        return False
+
+    def _say_unreadable(self):
+        self.note, self.note_until = "Couldn't read that contract - click the row again", self.clock() + NOTE_S
 
     # ---- full reads
     def full_read(self, region):
@@ -336,19 +415,24 @@ class Tracker:
         if click:
             self.note = None
             if self.select(region, *click):
+                self.cleared = None
                 return self._result()  # just read, so show it right away
             if self._among_rows(click[1]):
                 self.sel = None  # never leave the old contract up as if it were the one just clicked
             if self.sel is None and self.info and not self.header_misses:
-                self.note, self.note_until = "No contract read there - click the row again", self.clock() + NOTE_S
+                self._say_unreadable()
         if self.full_at is None:
             self.full_read(region)
         elif self._full_due():
             self._refresh(region)
         if self.info and (self.head_at is None or self.clock() - self.head_at >= HEAD_S):
             self.check_head(region)
+        if self.follow_outline(region):
+            self.row_at = self.clock()
+            return self._result()
         s = self.sel
-        if s:
+        if s and (self.row_at is None or self.clock() - self.row_at >= ROW_S * 0.9):
+            self.row_at = self.clock()
             ok = self.follow(region)
             if not ok and s.placed:
                 # the row probably scrolled: look for it now instead of waiting for the next full read
@@ -378,12 +462,22 @@ class Worker(threading.Thread):
         self.gen = 0          # goes up on every start/stop/clear, so older results can be dropped
         self.pending = None
         self.latest = None
+        self.clearing = False
+
+    def clear(self):
+        """Forget the selected contract but keep going."""
+        with self.cond:
+            self.clearing = True
+            self.gen += 1
+            self.pending = self.latest = None
+            self.cond.notify()
 
     def configure(self, region, running):
         """Start, stop or start over (which also forgets the selected contract)."""
         with self.cond:
             self.region = tuple(region) if region else None
             self.running = bool(running and region)
+            self.clearing = False
             self.gen += 1
             self.pending = self.latest = None
             self.cond.notify()
@@ -409,18 +503,21 @@ class Worker(threading.Thread):
         while True:
             with self.cond:
                 if self.running and not self.pending and gen == self.gen:
-                    self.cond.wait(ROW_S)
+                    self.cond.wait(OUTLINE_S)
                 while not self.running:
                     self.cond.wait()
                 click, self.pending = self.pending, None
                 region, new_gen = self.region, self.gen
+                clearing, self.clearing = self.clearing, False
             t0 = time.perf_counter()
             try:
                 if tracker is None:
                     tracker = Tracker(self.make_ocr(), scanner=Scanner(self.make_ocr, self._scanned))  # made on this thread
-                if new_gen != gen:
+                if clearing:
+                    tracker.clear()
+                elif new_gen != gen:
                     tracker.reset()
-                    gen = new_gen
+                gen = new_gen
                 result = tracker.step(region, click)
             except Exception as e:  # e.g. the screen can't be captured while Windows is locked
                 result = {"error": str(e) or type(e).__name__}
