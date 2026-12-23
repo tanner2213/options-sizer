@@ -1,10 +1,10 @@
 """Follows one contract on the options chain. No UI in here.
 
-Two kinds of read keep it quick:
-  * full read - the whole chain area. Finds the columns, the rows and Calls/Puts. Slow (~0.2 s), so it is only
-                done when the header area changes (columns, Calls/Puts), when the selected row isn't where it was,
-                and every FULL_MAX_S as a check.
-  * row read  - a thin strip around one row. Very quick (~0.01-0.02 s). Every price shown comes from one.
+Three kinds of read keep it quick:
+  * row read    - a thin strip around one row (~0.02 s). Every price shown comes from one.
+  * header read - the column headers and the Calls/Puts label (~0.03 s), whenever that area changes.
+  * full read   - the whole chain area (~0.25 s). Finds where every row is. Done on a second thread when the
+                  selected row isn't where it was, and every FULL_S as a check, so clicks don't wait for it.
 Text recognition is skipped while the pixels haven't changed.
 """
 import threading
@@ -14,13 +14,13 @@ from dataclasses import dataclass
 from chain_parser import parse_chain
 
 ROW_S = 0.2          # how often the selected row is checked
-FULL_S = 1.5         # how often to check whether the header area changed
-FULL_MAX_S = 5.0     # a full read is never older than this
+HEAD_S = 0.5         # how often the header area is checked
+FULL_S = 5.0         # how often the whole area is checked
 BLIND_S = 0.4        # ... while the chain or the selected contract can't be found
 STALE_MISSES = 4     # failed checks in a row before the numbers are greyed out
 NOTE_S = 3.0         # how long a message about a click stays up
 JUMP = 1.25          # a price move bigger than this must be read twice before it is believed
-READS = ((2.0, 1.6), (3.0, 1.1), (2.5, 2.2))  # (zoom, padding in row heights); each misreads differently
+READS = ((2.0, 1.6), (3.0, 1.1), (2.5, 2.2))  # (zoom, padding in text heights); each misreads differently
 
 
 def clicked_side(info, x):
@@ -30,22 +30,21 @@ def clicked_side(info, x):
     return None
 
 
-def contract_at(contracts, x, y, side=None):
-    """The contract row under a screen point (None if the click wasn't on a contract row)."""
-    best, best_d = None, None
-    for c in contracts:
-        if side and c.side != side:
-            continue
-        x1, y1, x2, y2 = c.bbox
-        h = max(y2 - y1, 8)
-        if not (y1 - h * 0.6 <= y <= y2 + h * 0.6):
-            continue
-        dy = abs(y - (y1 + y2) / 2)
-        dx = 0 if x1 - 8 <= x <= x2 + 8 else min(abs(x - x1), abs(x - x2))
-        d = dx * 2 + dy
-        if best is None or d < best_d:
-            best, best_d = c, d
-    return best
+def contract_at(contracts, y, side, reach):
+    """The contract whose row is at height y. Rows are much taller than their text, so `reach` (half the
+    distance between rows) decides how far from the text a click still counts."""
+    rows = [c for c in contracts if not side or c.side == side]
+    best = min(rows, key=lambda c: abs(y - middle(c)), default=None)
+    return best if best and abs(y - middle(best)) <= reach else None
+
+
+def middle(c):
+    return (c.bbox[1] + c.bbox[3]) / 2
+
+
+def median(values, default):
+    values = sorted(values)
+    return values[len(values) // 2] if values else default
 
 
 def price_of(contract, columns):
@@ -74,64 +73,164 @@ class Selection:
         return f"{self.strike:g}" + {"call": "C", "put": "P"}.get(self.side, "")
 
 
-class Tracker:
-    """One step() at a time; the Worker below calls it in a loop. `ocr` is a ScreenOCR."""
+@dataclass
+class Scan:
+    """A full read."""
+    region: tuple
+    pixels: bytes
+    contracts: list
+    info: dict
+    head_box: tuple = None  # everything above the first contract: column headers and the Calls/Puts label
+    head_px: bytes = None
 
-    def __init__(self, ocr, clock=time.monotonic):
-        self.ocr, self.clock = ocr, clock
+
+def scan(ocr, region, unless=None):
+    """Read the whole chain area. None if its pixels are still the same as `unless`."""
+    img = ocr.grab(region)
+    px = img.tobytes()
+    if px == unless:
+        return None
+    contracts, info = parse_chain(ocr.ocr_image(img, region[:2]))
+    out = Scan(region, px, contracts, info)
+    h = int(min((c.bbox[1] for c in contracts), default=region[1])) - region[1]
+    if h > 0:
+        out.head_box = (*region[:3], h)
+        out.head_px = img.crop((0, 0, img.width, h)).tobytes()
+    return out
+
+
+class Scanner(threading.Thread):
+    """Does full reads in the background, one at a time."""
+
+    def __init__(self, make_ocr, on_done):
+        super().__init__(daemon=True)
+        self.make_ocr, self.on_done = make_ocr, on_done
+        self.go = threading.Event()
+        self.busy = False
+        self.job = self.result = None
+        self.start()
+
+    def request(self, region, unless):
+        if not self.busy:
+            self.busy, self.result, self.job = True, None, (region, unless)
+            self.go.set()
+
+    def take(self):
+        r, self.result = self.result, None
+        return r
+
+    def run(self):
+        ocr = None
+        while True:
+            self.go.wait()
+            self.go.clear()
+            try:
+                ocr = ocr or self.make_ocr()
+                self.result = scan(ocr, *self.job)
+            except Exception:
+                pass  # the row reads hit the same problem and report it
+            self.busy = False
+            self.on_done()
+
+
+class Tracker:
+    """One step() at a time; the Worker below calls it in a loop. `ocr` is a ScreenOCR.
+
+    Without a scanner, full reads are done on the spot.
+    """
+
+    def __init__(self, ocr, clock=time.monotonic, scanner=None):
+        self.ocr, self.clock, self.scanner = ocr, clock, scanner
         self.reset()
 
     def reset(self):
-        self.info = None         # from the last good full read
-        self.contracts = []
+        self.info = None         # columns and Calls/Puts
+        self.contracts = []      # from the last good full read
+        self.text_h, self.pitch = 14, 28
         self.sel = None
-        self.full_at = None
-        self.full_px = self.row_px = self.head = None
+        self.full_at = self.head_at = None
+        self.full_px = self.row_px = self.head_box = self.head_px = None
         self.header_misses = 0
         self.note, self.note_until = None, 0
 
-    # ---- reads
+    # ---- full reads
     def full_read(self, region):
-        """Refresh columns, rows and Calls/Puts. True if the chain is readable."""
+        """Do a full read right now. True if the chain is readable."""
         self.full_at = self.clock()
-        img = self.ocr.grab(region)
-        px = img.tobytes()
-        if not (px == self.full_px and self.info and not self.header_misses):
-            self.full_px = px
-            contracts, info = parse_chain(self.ocr.ocr_image(img, region[:2]))
-            if not info["ok"]:
-                self.header_misses += 1
-                return False
-            self.header_misses = 0
-            self.info, self.contracts = info, contracts
-            # everything above the first contract: column headers and the Calls/Puts label
-            h = int(min((c.bbox[1] for c in contracts), default=region[1])) - region[1]
-            self.head = ((*region[:3], h), img.crop((0, 0, img.width, h)).tobytes()) if h > 0 else None
+        new = scan(self.ocr, region, self._same_px())
+        if new:
+            self._use(new)
+        else:
+            self._place()
+        return not self.header_misses
+
+    def _same_px(self):
+        return self.full_px if self.info and not self.header_misses else None
+
+    def _use(self, new):
+        self.full_px = new.pixels
+        if not new.info["ok"]:
+            self.header_misses += 1
+            return
+        self.header_misses = 0
+        self.info, self.contracts = new.info, new.contracts
+        self.head_box, self.head_px = new.head_box, new.head_px
+        self.text_h = max(8, median([c.bbox[3] - c.bbox[1] for c in new.contracts], self.text_h))
+        ys = sorted({round(middle(c)) for c in new.contracts})
+        gaps = [b - a for a, b in zip(ys, ys[1:]) if b - a > self.text_h * 0.8]
+        self.pitch = max(self.text_h * 1.2, median(gaps, self.text_h * 2))
         self._place()
-        return True
+
+    def _refresh(self, region):
+        """Full read in the background if there is a scanner; its result is picked up by a later step."""
+        if not self.scanner:
+            return self.full_read(region)
+        self.full_at = self.clock()
+        self.scanner.request(region, self._same_px() if self.sel is None or self.sel.placed else None)
+        return False
+
+    def _switched(self):
+        """True if a one-sided chain now shows Calls while we follow a Put, or the other way round."""
+        s, seen = self.sel, self.info["side"]
+        if self.info["straddle"] or seen == "any":  # "any": the label wasn't readable this time
+            return False
+        if s.side == "any":
+            s.side = seen
+        return s.side != seen
 
     def _place(self):
         """Find the selected contract among the rows of the last full read."""
         s = self.sel
         if not s:
             return
-        rows = [c for c in self.contracts if c.get("strike") == s.strike]
-        if self.info["straddle"]:
-            rows = [c for c in rows if c.side == s.side]
-        else:
-            seen = self.info["side"]  # "any" when the Calls/Puts label wasn't readable this time
-            if s.side == "any":
-                s.side = seen
-            elif seen not in ("any", s.side):
-                rows = []  # the chain was switched between Calls and Puts
-        s.placed = bool(rows)
-        if rows:
+        rows = [c for c in self.contracts if c.get("strike") == s.strike
+                and (c.side == s.side or not self.info["straddle"])]
+        s.placed = bool(rows) and not self._switched()
+        if s.placed:
             # the same strike can be listed under two expiries: stay with the nearest one
             s.bbox = min(rows, key=lambda c: abs(c.bbox[1] - s.bbox[1])).bbox
 
+    # ---- quick reads
+    def check_head(self, region):
+        """Notice changed columns or a switch between Calls and Puts, without a full read."""
+        self.head_at = self.clock()
+        if not self.head_box:
+            return
+        img = self.ocr.grab(self.head_box)
+        px = img.tobytes()
+        if px == self.head_px:
+            return
+        _, info = parse_chain(self.ocr.ocr_image(img, self.head_box[:2]))
+        if not info["ok"]:
+            self._refresh(region)
+            return
+        self.head_px, self.info = px, info
+        if self.sel and self._switched():
+            self.sel.placed = False
+
     def strip_box(self, region, y1, y2, pad):
         l, t, w, h = region
-        p = max(y2 - y1, 12) * pad
+        p = self.text_h * pad
         top, bottom = max(t, int(y1 - p)), min(t + h, int(y2 + p))
         return (l, top, w, bottom - top) if bottom - top >= 8 else None
 
@@ -145,10 +244,6 @@ class Tracker:
         return parse_chain(words, side_hint=self.info["side"], layout=self.info["layout"])[0]
 
     # ---- selecting
-    def _row_height(self):
-        hs = sorted(c.bbox[3] - c.bbox[1] for c in self.contracts)
-        return hs[len(hs) // 2] if hs else 20
-
     def _wide(self, c):
         """Box as wide as that side of the table, so it doesn't change width between reads."""
         same = [k.bbox for k in self.contracts if k.side == c.side] or [c.bbox]
@@ -156,20 +251,37 @@ class Tracker:
 
     def select(self, region, x, y):
         """Handle a click. True if it landed on a contract that could be read."""
-        for refresh in (False, True):
-            # normally the columns are already known, so a click only needs a quick row read
-            if (refresh or not self.info) and not self.full_read(region):
-                return False
-            known = {c.get("strike") for c in self.contracts}
-            side = clicked_side(self.info, x)
-            half = self._row_height() / 2
-            for attempt in range(len(READS)):
-                hit = contract_at(self.rows_near(region, y - half, y + half, attempt), x, y, side)
-                price = hit and hit.get("strike") in known and price_of(hit, self.info["columns"])
-                if price:
-                    self.sel = Selection(hit.side, hit.get("strike"), self._wide(hit), price)
-                    self.row_px = None
-                    return True
+        if not self.info and not self.full_read(region):
+            return False
+        self.check_head(region)
+        if self._select_row(region, x, y):
+            return True
+        # maybe the columns or row heights are out of date: look at everything once, if anything changed
+        before = self.full_px
+        return self.full_read(region) and self.full_px != before and self._select_row(region, x, y)
+
+    def _among_rows(self, y):
+        """False for clicks on the headers, buttons or other expiries around the contracts."""
+        ys = [middle(c) for c in self.contracts]
+        return bool(ys) and min(ys) - self.pitch / 2 <= y <= max(ys) + self.pitch / 2
+
+    def _select_row(self, region, x, y):
+        known = {c.get("strike") for c in self.contracts}
+        side = clicked_side(self.info, x)
+        half = self.pitch / 2
+        unknown = set()
+        for attempt in range(len(READS)):
+            hit = contract_at(self.rows_near(region, y - half, y + half, attempt), y, side, half + 1)
+            price = hit and price_of(hit, self.info["columns"])
+            if not price:
+                continue
+            strike = hit.get("strike")
+            if strike not in known and strike not in unknown:
+                unknown.add(strike)  # scrolled into view, or misread: believe it if a second read agrees
+                continue
+            self.sel = Selection(hit.side, strike, self._wide(hit), price)
+            self.row_px = None
+            return True
         return False
 
     # ---- following
@@ -200,7 +312,8 @@ class Tracker:
                     candidate = price  # a big jump: only believe it if another read says the same
                     continue
                 # ...and make sure the chain wasn't just switched between Calls and Puts
-                if not self.full_read(region) or not s.placed:
+                self.check_head(region)
+                if not s.placed:
                     return False
             s.price, s.bbox = price, self._wide(hit)
             box = self.strip_box(region, s.bbox[1], s.bbox[3], 0.3)
@@ -212,29 +325,35 @@ class Tracker:
     def _full_due(self):
         if self.full_at is None:
             return True
-        age = self.clock() - self.full_at
-        if self.header_misses or not self.info or (self.sel and not self.sel.placed):
-            return age >= BLIND_S
-        if age < FULL_S:
-            return False
-        return age >= FULL_MAX_S or not self.head or self.ocr.grab(self.head[0]).tobytes() != self.head[1]
+        lost = self.header_misses or not self.info or (self.sel and not self.sel.placed)
+        return self.clock() - self.full_at >= (BLIND_S if lost else FULL_S)
 
     def step(self, region, click=None):
         """One round. Returns what to show."""
+        done = self.scanner and self.scanner.take()
+        if done and done.region == region:
+            self._use(done)
         if click:
             self.note = None
             if self.select(region, *click):
                 return self._result()  # just read, so show it right away
-            if self.info and not self.header_misses:
-                self.note, self.note_until = "Couldn't read that row - click it again", self.clock() + NOTE_S
-        s = self.sel
-        if self._full_due():
+            if self._among_rows(click[1]):
+                self.sel = None  # never leave the old contract up as if it were the one just clicked
+            if self.sel is None and self.info and not self.header_misses:
+                self.note, self.note_until = "No contract read there - click the row again", self.clock() + NOTE_S
+        if self.full_at is None:
             self.full_read(region)
+        elif self._full_due():
+            self._refresh(region)
+        if self.info and (self.head_at is None or self.clock() - self.head_at >= HEAD_S):
+            self.check_head(region)
+        s = self.sel
         if s:
             ok = self.follow(region)
             if not ok and s.placed:
                 # the row probably scrolled: look for it now instead of waiting for the next full read
-                ok = self.full_read(region) and self.follow(region)
+                s.placed = False
+                ok = self._refresh(region) and self.follow(region)
                 s.placed = ok
             s.misses = 0 if ok else s.misses + 1
         return self._result()
@@ -276,6 +395,10 @@ class Worker(threading.Thread):
                 self.pending = (x, y)
                 self.cond.notify()
 
+    def _scanned(self):
+        with self.cond:
+            self.cond.notify()
+
     def take(self):
         with self.cond:
             r, self.latest = self.latest, None
@@ -294,7 +417,7 @@ class Worker(threading.Thread):
             t0 = time.perf_counter()
             try:
                 if tracker is None:
-                    tracker = Tracker(self.make_ocr())  # made here: screen capture and OCR are tied to a thread
+                    tracker = Tracker(self.make_ocr(), scanner=Scanner(self.make_ocr, self._scanned))  # made on this thread
                 if new_gen != gen:
                     tracker.reset()
                     gen = new_gen

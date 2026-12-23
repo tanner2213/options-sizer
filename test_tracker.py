@@ -84,6 +84,30 @@ class TrackerTest(unittest.TestCase):
             sel = self.step(click=at(k))["sel"]
             self.assertEqual((sel["label"], sel["price"]), (f"{k}P", round((k - 550) / 10, 2)))
 
+    def test_whole_height_of_the_row_can_be_clicked(self):
+        self.step(chain())
+        for off in (-18, -10, 10, 18):
+            x, y = at(575)
+            self.assertEqual(self.step(click=(x, y + off))["sel"]["label"], "575P", off)
+
+    def test_crossed_quote_can_be_clicked_and_followed(self):
+        sel = self.select(raw={575: "2.46"})  # bid is 2.48
+        self.assertEqual((sel["label"], sel["price"]), ("575P", 2.46))
+
+    def test_click_right_after_switching_to_calls(self):
+        self.select()
+        self.assertEqual(self.step(chain(label="Calls"), click=at(580))["sel"]["label"], "580C")
+
+    def test_header_click_keeps_the_contract(self):
+        self.select()
+        self.assertEqual(self.step(click=(REGION[0] + 400, REGION[1] + 15))["sel"]["label"], "575P")
+
+    def test_unreadable_row_does_not_leave_the_old_contract_up(self):
+        self.select()
+        r = self.step(chain(raw={580: ""}), click=at(580))
+        self.assertIsNone(r["sel"])
+        self.assertTrue(r["note"])
+
     def test_price_moves(self):
         self.select()
         self.assertEqual(self.step(chain(asks={575: 2.61}))["sel"]["price"], 2.61)

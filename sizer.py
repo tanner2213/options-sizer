@@ -527,6 +527,8 @@ class App(tk.Tk):
             self.last = r["sel"]
             self._show_contract(r["sel"])
         else:
+            if self.last:
+                self._show_nothing()
             self.overlay.draw(self.settings["region"],
                               note=msg if not r["chain_ok"] or r["note"] else "Click a contract in the chain")
 

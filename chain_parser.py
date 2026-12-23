@@ -254,7 +254,8 @@ def parse_chain(words, side_hint="any", layout=None):
             # reject rows whose prices are inconsistent (usually a misread digit). Last is not checked:
             # on a thinly traded contract it can be hours old and far from the current bid/ask.
             b, a = vals.get("bid"), vals.get("ask")
-            if b is not None and a is not None and a < b:
+            # A slightly crossed quote (bid 0.90, ask 0.89) is normal: the two sides update separately.
+            if b is not None and a is not None and a < b * 0.8 - 0.05:
                 continue
             if straddle and shared_strike and "strike" not in vals:
                 v = parse_number(" ".join(shared_strike))
