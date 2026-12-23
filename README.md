@@ -1,6 +1,6 @@
 # Options Sizer
 
-**Click a contract on your options chain, and Options Sizer tells you how many contracts to buy and what your stop loss and take profit are worth in dollars. It updates every second as the contract's price moves.**
+**Click a contract on your options chain, and Options Sizer tells you how many contracts to buy and what your stop loss and take profit are worth in dollars. It updates within a fraction of a second as the contract's price moves.**
 
 It reads your screen with the text recognition built into Windows. It doesn't log into your broker, connect to any account or place orders. It only looks at what's visible on screen.
 
@@ -26,7 +26,7 @@ It reads your screen with the text recognition built into Windows. It doesn't lo
 3. Click **1. Select chain area** and drag a box around the chain:
    - Start the box **just below the dark strip** above the chain. The result line appears in that strip.
    - Include the **header row** (Strike, Bid, Ask...).
-4. Click **2. Start**.
+4. It starts by itself. Next time, just click **2. Start**; your chain area is remembered.
 5. **Click any contract row in the chain.** That's it.
 
 To switch contracts, click a different row. To stop tracking, click **Clear selection**.
@@ -48,7 +48,9 @@ A **white box** around the contract you clicked, and one line above the chain:
 
 The panel shows the same numbers, plus what you'd spend and the exact **stop price** and **target price**.
 
-All of these update **every second** as the contract's price moves. The app follows the contract by its **strike and Calls/Puts**, so it keeps tracking the same one even if the chain scrolls. If it can't find the contract for a few seconds (for example it scrolled off screen), the box turns grey and says "not found – click it again".
+The price is checked **about 5 times a second**. The app follows the contract by its **strike and Calls/Puts**, so it keeps tracking the same one even if the chain scrolls. If it can't find the contract for a few seconds (for example it scrolled off screen), the box disappears and the line turns grey and says "not visible". Scroll back and it picks up again.
+
+A price that can't be read clearly (for example a missing decimal point) is never used: the last good price stays up until the next clear read.
 
 The box and text don't block your clicks and don't appear in screenshots.
 
@@ -63,7 +65,7 @@ The box and text don't block your clicks and don't appear in screenshots.
 | **Take profit %** | 25 | You exit if the contract rises this % from your entry |
 | **Rounding** | Down / Up | How to turn your Sizing $ into whole contracts (see below) |
 
-Click **Apply** after changing a number. Rounding applies as soon as you click it. Settings are saved in `settings.json` next to the app and remembered when you reopen it. Closing the app with the X also saves. On the first launch each day, it reminds you to check your sizing.
+Changes apply as you type. A number that isn't valid turns red and the last good one is used. Settings are saved in `settings.json` next to the app and remembered when you reopen it. Closing the app with the X also saves. Until you've used it that day, it reminds you to check your sizing.
 
 ---
 
@@ -116,7 +118,8 @@ This is a calculator. It isn't financial advice. Fills, slippage and fast market
 | `OptionsSizer.exe` | The app. Double-click to run; no install needed |
 | `settings.json` | Your saved settings and chain area (created automatically) |
 | `README.md` | This guide |
-| `sizer.py`, `chain_parser.py`, `ocr_engine.py` | The source code the .exe was built from |
+| `sizer.py`, `tracker.py`, `chain_parser.py`, `ocr_engine.py` | The source code the .exe was built from |
+| `test_tracker.py` | For developers: tests, run with `.venv\Scripts\python -m unittest` |
 | `run.bat`, `demo_chain.py` | For developers: `run.bat demo` runs the source version with a fake moving chain for practice (needs Python) |
 | `build.bat`, `requirements.txt` | For developers: rebuilds `OptionsSizer.exe` (needs Python 3.10+) |
 | `app_icon.ico` | The app icon |

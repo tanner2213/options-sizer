@@ -188,14 +188,21 @@ def find_underlying(rows, strikes=()):
     return None, None
 
 
-def parse_chain(words, side_hint="any"):
-    """Return (contracts, info). side_hint is used for single-sided chains ('call'/'put'/'any')."""
+def parse_chain(words, side_hint="any", layout=None):
+    """Return (contracts, info). side_hint is used for single-sided chains ('call'/'put'/'any').
+
+    layout is info["layout"] from an earlier full read. Pass it to parse a few rows on their own,
+    without the header row in the picture.
+    """
     rows = group_rows(words)
-    hdr = find_header(rows)
-    if not hdr:
-        return [], {"ok": False, "msg": "No options-chain header found (need e.g. Strike/Bid/Ask/Volume)."}
-    hidx, header_cols = hdr
-    cols, straddle = build_columns(header_cols)
+    if layout:
+        hidx, (cols, straddle) = -1, layout
+    else:
+        hdr = find_header(rows)
+        if not hdr:
+            return [], {"ok": False, "msg": "No options-chain header found (need e.g. Strike/Bid/Ask/Volume)."}
+        hidx, header_cols = hdr
+        cols, straddle = build_columns(header_cols)
     has_strike = any(c.name == "strike" for c in cols)
     # single-sided chain (e.g. Webull "Puts" view): read Calls/Puts from the screen if visible
     if not straddle and side_hint == "any":
@@ -232,6 +239,7 @@ def parse_chain(words, side_hint="any"):
                     shared_strike = sd["vals"]["strike"]
         for sd, slot in per_side.items():
             vals = {}
+            no_decimal = set()
             for k, texts in slot["vals"].items():
                 joined = "".join(texts)
                 if k == "change":  # decided per column after all rows are read (see below)
@@ -241,11 +249,12 @@ def parse_chain(words, side_hint="any"):
                 v = parse_number(joined)  # OCR sometimes splits "15.20" into "1" "5.20"
                 if v is not None:
                     vals[k] = v
-            # reject rows whose prices are inconsistent (usually a misread digit)
-            b, a, l = vals.get("bid"), vals.get("ask"), vals.get("last")
+                    if k in ("bid", "ask", "last") and v and not re.search(r"[.,]\d", joined):
+                        no_decimal.add(k)
+            # reject rows whose prices are inconsistent (usually a misread digit). Last is not checked:
+            # on a thinly traded contract it can be hours old and far from the current bid/ask.
+            b, a = vals.get("bid"), vals.get("ask")
             if b is not None and a is not None and a < b:
-                continue
-            if l and a and b and not (b * 0.5 <= l <= a * 1.5):
                 continue
             if straddle and shared_strike and "strike" not in vals:
                 v = parse_number(" ".join(shared_strike))
@@ -262,6 +271,7 @@ def parse_chain(words, side_hint="any"):
             side = sd if sd != "any" else side_hint
             ct = Contract(side, vals, bbox, row_index=ri)
             ct._sd = sd
+            ct.no_decimal = no_decimal  # prices read without a decimal point: "1.02" misread as "102"
             contracts.append(ct)
     # a "Chg" column whose cells are mostly "x.x%" is really % change (OCR often drops the % sign)
     for sd, (hits, total) in pct_votes.items():
@@ -287,5 +297,5 @@ def parse_chain(words, side_hint="any"):
         missing.append("Last")
     return contracts, {"ok": True, "straddle": straddle, "columns": [f"{c.side}:{c.name}" for c in cols],
                        "strike_cx": next((c.cx for c in cols if c.name == "strike"), None),
-                       "side": side_hint, "missing": missing, "underlying": und_px, "symbol": und_sym,
+                       "side": side_hint, "missing": missing, "layout": (cols, straddle), "underlying": und_px, "symbol": und_sym,
                        "msg": f"{len(contracts)} contracts read"}

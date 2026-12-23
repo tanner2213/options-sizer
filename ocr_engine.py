@@ -42,8 +42,8 @@ class ScreenOCR:
         shot = self.sct.grab({"left": left, "top": top, "width": w, "height": h})
         return Image.frombytes("RGB", shot.size, shot.rgb)
 
-    def ocr_image(self, img: Image.Image, offset=(0, 0)):
-        s = self.scale
+    def ocr_image(self, img: Image.Image, offset=(0, 0), scale=None):
+        s = scale or self.scale
         if s != 1:
             img = img.resize((int(img.width * s), int(img.height * s)), Image.LANCZOS)
         bgra = img.convert("RGBA").tobytes("raw", "BGRA")
